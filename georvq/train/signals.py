@@ -20,6 +20,7 @@ class StopFlag:
 
     def __init__(self):
         self.signum = None
+        self.armed = False
 
     def __bool__(self):
         return self.signum is not None
@@ -34,6 +35,16 @@ class StopFlag:
                   f"end of this step, then exiting", flush=True)
         self.signum = signum
 
+    def rearm(self):
+        """Install this flag's handlers again. The CUDA backend of
+        torch.compile (libtriton) installs its own native SIGUSR1 and
+        SIGTERM handlers when it loads, on a cold compile cache, without
+        Python's record changing, so `signal.getsignal` still reports this
+        flag while a SIGUSR1 is lost."""
+        if self.armed:
+            for s in STOP_SIGNALS:
+                signal.signal(s, self._handler)
+
 
 @contextmanager
 def stop_on_signals():
@@ -46,8 +57,10 @@ def stop_on_signals():
         yield flag
         return
     prev = {s: signal.signal(s, flag._handler) for s in STOP_SIGNALS}
+    flag.armed = True
     try:
         yield flag
     finally:
+        flag.armed = False
         for s, h in prev.items():
             signal.signal(s, h)

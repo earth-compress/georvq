@@ -7,6 +7,7 @@ fp32 outside it. VQ state must never see reduced precision.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -242,8 +243,56 @@ def setup_data(cfg: Config, source, device):
 def train(cfg: Config, gpu=0):
     """Train a pyramid codec. SIGUSR1 or SIGTERM during the run saves a
     resumable `model.pt` at the end of the current step and exits 0."""
-    with stop_on_signals() as stop:
+    with stop_on_signals() as stop, _compile_settings(cfg):
         return _train(cfg, gpu, stop)
+
+
+# Graphs compiled per compiled function, at most. Each distinct batch size
+# (ramp, full batch, every validation chunk), mode and input dtype is one.
+COMPILE_RECOMPILE_LIMIT = 32
+
+
+def _compile_settings(cfg: Config):
+    """Dynamo settings for a compiled run, restored when the run ends.
+    The config is process-wide, so it is patched only on the compile path
+    and only for the duration of training. With automatic dynamic shapes
+    off, a new batch size compiles a further static graph instead of
+    replacing the graph by a slower one with a symbolic batch dimension."""
+    if not cfg.train.compile_encoder_decoder:
+        return contextlib.nullcontext()
+    import torch._dynamo
+    return torch._dynamo.config.patch(
+        automatic_dynamic_shapes=False,
+        recompile_limit=COMPILE_RECOMPILE_LIMIT)
+
+
+def _compile_encoder_decoder(model, grad_ckpt):
+    """Compile the encoder and decoder in place. With `grad_ckpt`, a
+    module that runs layers under torch.utils.checkpoint has each of those
+    layers compiled instead: a graph that contains the checkpoint calls
+    keeps the activations they discard."""
+    for module in (model.tokenizer, model.decoder):
+        layers = _checkpointed_layers(module) if grad_ckpt else None
+        for unit in layers or [module]:
+            unit.compile()
+
+
+def _checkpointed_layers(module):
+    """The layers `module` runs under torch.utils.checkpoint when its
+    grad_ckpt is set, or None for a module not listed here."""
+    from georvq.model.decoder import DecoderBank, PyramidAttnDecoder
+    from georvq.model.ladder import LadderDecoder
+    from georvq.model.tiersum import TierSumDecoder
+    from georvq.model.tokenizer import ViTTokenizer
+    if isinstance(module, ViTTokenizer):
+        return list(module.vit.layers)
+    if isinstance(module, DecoderBank):
+        return [blk for member in module.members for blk in member.blocks]
+    if isinstance(module, LadderDecoder):
+        return [blk for stage in module.stages for blk in stage]
+    if isinstance(module, (PyramidAttnDecoder, TierSumDecoder)):
+        return list(module.blocks)
+    return None
 
 
 def _train(cfg: Config, gpu, stop):
@@ -286,6 +335,8 @@ def _train(cfg: Config, gpu, stop):
           f"{tuple_bits(specs, canon['full']):.0f} bits/window", flush=True)
 
     model = build_model(cfg, device)
+    if cfg.train.compile_encoder_decoder:
+        _compile_encoder_decoder(model, cfg.train.grad_ckpt)
     if model.side_bits():
         print(f"stats channel: +{model.side_bits():.0f} bits/window "
               f"({model.side_bits() / cfg.model.window ** 2:.3f} b/px) "
@@ -1170,6 +1221,11 @@ def _train(cfg: Config, gpu, stop):
                 or step == cfg.train.steps) and D.is_main():
             save_model_pt(step, cfg.train.save_optim)
             last_save = step
+        if cfg.train.compile_encoder_decoder:
+            # a compile at any step (a new shape after the batch ramp or in
+            # validation) may load the compiler backend, which displaces the
+            # stop handlers
+            stop.rearm()
         if _stop_requested(stop, ddp_world, device):
             if D.is_main():
                 # always with optimizer state: this save exists to be

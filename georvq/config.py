@@ -593,6 +593,12 @@ class TrainConfig(StrictModel):
     save_optim: bool = True
     amp: bool = True
     grad_ckpt: bool = False
+    # Compile the encoder (tokenizer) and decoder in place with
+    # torch.compile, so state-dict names are unchanged. With grad_ckpt,
+    # the layers a module checkpoints are compiled one by one, so the
+    # checkpoint calls stay outside the graphs. Without it the module is
+    # compiled whole. Distinct from the retired train.compile.
+    compile_encoder_decoder: bool = False
     tf32: bool = True
     init_from: Optional[Path] = None
     # A warm start with vq.warmup_steps > 0 refits the codebooks by
