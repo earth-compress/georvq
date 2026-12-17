@@ -66,15 +66,19 @@ def _interrupt_at(monkeypatch, at, sig=signal.SIGUSR1):
 
 
 @pytest.mark.slow
-def test_resume_continues_the_run(smoke, monkeypatch):
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_resume_continues_the_run(smoke, monkeypatch, prefetch):
     """Stopped by SIGUSR1 at step 20 and resumed, the run reaches the
     same step-30 state as one that ran straight through."""
     from georvq.train import loop
-    full = loop.train(load_config("configs/smoke.yaml", smoke("a")), gpu=-1)
+    pool = [f"data.pool.prefetch={prefetch}"]
+    full = loop.train(load_config("configs/smoke.yaml", smoke("a") + pool),
+                      gpu=-1)
 
     real = _interrupt_at(monkeypatch, 20)
     with pytest.raises(SystemExit) as e:
-        loop.train(load_config("configs/smoke.yaml", smoke("b")), gpu=-1)
+        loop.train(load_config("configs/smoke.yaml", smoke("b") + pool),
+                   gpu=-1)
     assert e.value.code == 0
     monkeypatch.setattr(loop, "mark_resets", real)
     run_b = os.path.join(smoke("b")[1].split("=", 1)[1], "smoke")
@@ -83,7 +87,7 @@ def test_resume_continues_the_run(smoke, monkeypatch):
     assert not os.path.exists(os.path.join(run_b, "final_val.json"))
 
     cfg = load_config("configs/smoke.yaml",
-                      smoke("b") + [f"train.resume={run_b}/model.pt"])
+                      smoke("b") + pool + [f"train.resume={run_b}/model.pt"])
     resumed = loop.train(cfg, gpu=-1)
     a = torch.load(os.path.join(full, "model.pt"), weights_only=False)
     b = torch.load(os.path.join(resumed, "model.pt"), weights_only=False)
