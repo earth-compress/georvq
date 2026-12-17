@@ -374,7 +374,8 @@ def _train(cfg: Config, gpu, stop):
     # to Source.prep, so a config that names none runs the historical path
     from georvq.data.sampler import WindowSampler
     from georvq.sources.prep import build_prep
-    sampler = WindowSampler(pool, cfg.model)
+    sampler = WindowSampler(pool, cfg.model, prefetch=cfg.data.pool.prefetch,
+                            seed=cfg.train.seed + 1000 * D.rank())
     prep = build_prep(cfg.data.prep.name, source, cfg.model,
                       params=cfg.data.prep.params)
 
@@ -604,20 +605,25 @@ def _train(cfg: Config, gpu, stop):
                   f"{ts.get('quality_key')!r}); best and collapse-guard "
                   "trackers restart", flush=True)
         set_level_state(model, ts["vq"])
+        if cfg.data.pool.prefetch and "sampler_rng" in ts:
+            sampler.set_state(ts["sampler_rng"])
         start = resume_ck["step"] + 1
         rng0 = ts["rng"]
         del resume_ck
         set_rng_state(rng0)   # last, so the stream continues the run's
 
     def train_state():
-        return {"quality_key": qm.key,
-                "best_q": float(best_q),
-                "best_is_quantized": bool(best_is_quantized),
-                "best_ceil_guard": float(best_ceil_guard),
-                "nonfinite_steps": int(nonfinite_steps),
-                "last_full_q": (None if last_full_q is None
-                                else float(last_full_q)),
-                "vq": level_state(model), "rng": rng_state()}
+        state = {"quality_key": qm.key,
+                 "best_q": float(best_q),
+                 "best_is_quantized": bool(best_is_quantized),
+                 "best_ceil_guard": float(best_ceil_guard),
+                 "nonfinite_steps": int(nonfinite_steps),
+                 "last_full_q": (None if last_full_q is None
+                                 else float(last_full_q)),
+                 "vq": level_state(model), "rng": rng_state()}
+        if cfg.data.pool.prefetch:
+            state["sampler_rng"] = sampler.state()
+        return state
 
     def save_model_pt(step, with_optim):
         save_checkpoint(os.path.join(run_dir, "model.pt"), model, cfg,
@@ -1254,6 +1260,7 @@ def _train(cfg: Config, gpu, stop):
     if reporter is not None and not reporter.close():
         print("warning: report worker did not flush before timeout",
               flush=True)
+    sampler.close()
     pool.shutdown()
     D.cleanup()
     if stopped is not None:

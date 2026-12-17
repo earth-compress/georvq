@@ -506,6 +506,10 @@ class PoolConfig(StrictModel):
     device: Literal["cuda", "cpu"] = "cuda"
     cycle: bool = False             # FIFO sweep of the whole store per epoch
     align_crops: bool = False       # snap crop offsets to the store's grid period
+    # Draw the next training batch on a background thread while the
+    # current one trains. The crops then come from a generator of the
+    # sampler's own, whose state the resume checkpoint carries.
+    prefetch: bool = False
 
     @model_validator(mode="after")
     def _check(self):
